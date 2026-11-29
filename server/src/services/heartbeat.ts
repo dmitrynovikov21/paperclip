@@ -19212,26 +19212,51 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       ...(resultJson ? { resultJson } : {}),
     });
 
-    await setWakeupStatus(run.wakeupRequestId, "cancelled", {
-      finishedAt,
-      error: reason,
-    });
+    // From here on the run row is terminal, and no later pass revisits it: the
+    // orphan reaper and the host watchdog only pick `running` runs. A failed
+    // step must not skip the steps after it, or the issue lock and a deferred
+    // wake stay behind a terminal holder (HELA-21417). Run every step, then
+    // rethrow the first failure so the caller still sees it.
+    const finalizationErrors: unknown[] = [];
+    const runFinalizationStep = async (step: string, fn: () => Promise<unknown>) => {
+      try {
+        await fn();
+      } catch (error) {
+        finalizationErrors.push(error);
+        logger.warn(
+          { err: error, runId: run.id, step },
+          "cancelled run finalization step failed; running the remaining steps",
+        );
+      }
+    };
+
+    await runFinalizationStep("wakeup_status", () =>
+      setWakeupStatus(run.wakeupRequestId, "cancelled", {
+        finishedAt,
+        error: reason,
+      }),
+    );
 
     if (cancelled) {
-      await appendRunEvent(cancelled, 1, {
-        eventType: "lifecycle",
-        stream: "system",
-        level: "warn",
-        message: options.eventMessage ?? "run cancelled",
-        ...(options.eventPayload ? { payload: options.eventPayload } : {}),
-      });
-      await releaseIssueExecutionAndPromote(cancelled);
+      await runFinalizationStep("run_event", () =>
+        appendRunEvent(cancelled, 1, {
+          eventType: "lifecycle",
+          stream: "system",
+          level: "warn",
+          message: options.eventMessage ?? "run cancelled",
+          ...(options.eventPayload ? { payload: options.eventPayload } : {}),
+        }),
+      );
+      await runFinalizationStep("issue_release", () => releaseIssueExecutionAndPromote(cancelled));
     }
 
-    await finalizeAgentStatus(run.agentId, "cancelled", undefined, {
-      wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
-    });
-    await startNextQueuedRunForAgent(run.agentId);
+    await runFinalizationStep("agent_status", () =>
+      finalizeAgentStatus(run.agentId, "cancelled", undefined, {
+        wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
+      }),
+    );
+    await runFinalizationStep("next_queued_run", () => startNextQueuedRunForAgent(run.agentId));
+    if (finalizationErrors.length > 0) throw finalizationErrors[0];
     return cancelled;
   }
 

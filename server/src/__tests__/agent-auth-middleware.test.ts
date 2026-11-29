@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agentApiKeys,
@@ -13,6 +13,7 @@ import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { assertCompanyAccess } from "../routes/authz.js";
+import { logger } from "../middleware/logger.js";
 
 function hashToken(token: string) {
   return createHash("sha256").update(token).digest("hex");
@@ -33,7 +34,14 @@ function createSelectChain(rowsForTable: (table: unknown) => unknown[]) {
 function createDbState(input: {
   agent: { id: string; companyId: string; status?: string };
   agentKey?: { id: string; agentId: string; companyId: string; keyHash: string; responsibleUserId?: string | null };
-  run?: { id: string; companyId: string; agentId: string; responsibleUserId?: string | null };
+  run?: {
+    id: string;
+    companyId: string;
+    agentId: string;
+    responsibleUserId?: string | null;
+    status?: string;
+    finishedAt?: Date | null;
+  };
 }) {
   const activity: Array<Record<string, unknown>> = [];
   const agentRow = {
@@ -58,6 +66,8 @@ function createDbState(input: {
         companyId: input.run.companyId,
         agentId: input.run.agentId,
         responsibleUserId: input.run.responsibleUserId ?? null,
+        status: input.run.status ?? "running",
+        finishedAt: input.run.finishedAt ?? null,
       }
     : null;
 
@@ -153,6 +163,7 @@ describe("agent auth middleware", () => {
   const originalSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
   const originalTtl = process.env.PAPERCLIP_AGENT_JWT_TTL_SECONDS;
   const originalInstanceId = process.env.PAPERCLIP_INSTANCE_ID;
+  const originalRunGrace = process.env.PAPERCLIP_AGENT_JWT_RUN_GRACE_SECONDS;
 
   beforeEach(() => {
     process.env.PAPERCLIP_AGENT_JWT_SECRET = "auth-middleware-secret";
@@ -160,6 +171,7 @@ describe("agent auth middleware", () => {
     // Pin the control-plane instance so mint/verify (and the hand-crafted
     // legacy token helper) all derive keys under the "default" live instance.
     delete process.env.PAPERCLIP_INSTANCE_ID;
+    delete process.env.PAPERCLIP_AGENT_JWT_RUN_GRACE_SECONDS;
   });
 
   afterEach(() => {
@@ -169,6 +181,9 @@ describe("agent auth middleware", () => {
     else process.env.PAPERCLIP_AGENT_JWT_TTL_SECONDS = originalTtl;
     if (originalInstanceId === undefined) delete process.env.PAPERCLIP_INSTANCE_ID;
     else process.env.PAPERCLIP_INSTANCE_ID = originalInstanceId;
+    if (originalRunGrace === undefined) delete process.env.PAPERCLIP_AGENT_JWT_RUN_GRACE_SECONDS;
+    else process.env.PAPERCLIP_AGENT_JWT_RUN_GRACE_SECONDS = originalRunGrace;
+    vi.restoreAllMocks();
   });
 
   it("uses the signed responsible_user_id claim and keeps the signed run id authoritative", async () => {
@@ -376,6 +391,122 @@ describe("agent auth middleware", () => {
       entityType: "agent_api_key",
       entityId: keyId,
       details: { method: "GET", url: `/companies/${companyId}/protected` },
+    });
+  });
+
+  describe("run JWT bound to a live run (HELA-21417)", () => {
+    const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000);
+
+    function setup(run?: { status?: string; finishedAt?: Date | null; agentId?: string; companyId?: string }) {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      const runId = randomUUID();
+      const { db } = createDbState({
+        agent: { id: agentId, companyId },
+        run: run
+          ? {
+              id: runId,
+              companyId: run.companyId ?? companyId,
+              agentId: run.agentId ?? agentId,
+              responsibleUserId: "user-claim",
+              status: run.status,
+              finishedAt: run.finishedAt ?? null,
+            }
+          : undefined,
+      });
+      const token = createLocalAgentJwt(agentId, companyId, "claude_local", runId, "user-claim");
+      return { app: createApp(db), companyId, runId, token };
+    }
+
+    async function actorOf(input: { app: express.Express; runId: string; token: string | null }) {
+      return request(input.app)
+        .get("/actor")
+        .set("Authorization", `Bearer ${input.token}`)
+        .set("X-Paperclip-Run-Id", input.runId);
+    }
+
+    it.each(["running", "queued", "scheduled_retry"])("accepts the key while its run is %s", async (status) => {
+      const ctx = setup({ status });
+      const res = await actorOf(ctx);
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({ type: "agent", runId: ctx.runId, source: "agent_jwt" });
+    });
+
+    it("keeps a long run authenticated past the old one-hour TTL", async () => {
+      process.env.PAPERCLIP_AGENT_JWT_TTL_SECONDS = "30600";
+      const ctx = setup({ status: "running" });
+      const exp = JSON.parse(Buffer.from(ctx.token!.split(".")[1]!, "base64url").toString("utf8")).exp;
+      vi.useFakeTimers({ now: Date.now() + 2 * 60 * 60_000, toFake: ["Date"] });
+      try {
+        const res = await actorOf(ctx);
+        expect(exp - Math.floor(Date.now() / 1000)).toBeGreaterThan(0);
+        expect(res.status).toBe(200);
+        expect(res.body).toMatchObject({ type: "agent", runId: ctx.runId });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("accepts a finished run's key within the grace", async () => {
+      const ctx = setup({ status: "succeeded", finishedAt: minutesAgo(1) });
+      const res = await actorOf(ctx);
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({ type: "agent", runId: ctx.runId });
+    });
+
+    it.each(["succeeded", "interrupted", "failed", "cancelled", "timed_out"])(
+      "rejects the key of a run %s longer than the grace ago",
+      async (status) => {
+        const ctx = setup({ status, finishedAt: minutesAgo(6) });
+        const actor = await actorOf(ctx);
+        expect(actor.status).toBe(200);
+        expect(actor.body).toMatchObject({ type: "none" });
+
+        const protectedRes = await request(ctx.app)
+          .get(`/companies/${ctx.companyId}/protected`)
+          .set("Authorization", `Bearer ${ctx.token}`)
+          .set("X-Paperclip-Run-Id", ctx.runId);
+        expect(protectedRes.status).toBe(401);
+      },
+    );
+
+    it("rejects a terminal run without finished_at", async () => {
+      const ctx = setup({ status: "failed", finishedAt: null });
+      const res = await actorOf(ctx);
+      expect(res.body).toMatchObject({ type: "none" });
+    });
+
+    it("reads the grace from PAPERCLIP_AGENT_JWT_RUN_GRACE_SECONDS", async () => {
+      process.env.PAPERCLIP_AGENT_JWT_RUN_GRACE_SECONDS = "0";
+      const strict = setup({ status: "succeeded", finishedAt: minutesAgo(1) });
+      expect((await actorOf(strict)).body).toMatchObject({ type: "none" });
+
+      process.env.PAPERCLIP_AGENT_JWT_RUN_GRACE_SECONDS = "900";
+      const relaxed = setup({ status: "succeeded", finishedAt: minutesAgo(10) });
+      expect((await actorOf(relaxed)).body).toMatchObject({ type: "agent", runId: relaxed.runId });
+    });
+
+    it("rejects the key when the run row is missing or belongs to another agent or company", async () => {
+      const missing = setup();
+      expect((await actorOf(missing)).body).toMatchObject({ type: "none" });
+
+      const otherAgent = setup({ status: "running", agentId: randomUUID() });
+      expect((await actorOf(otherAgent)).body).toMatchObject({ type: "none" });
+
+      const otherCompany = setup({ status: "running", companyId: randomUUID() });
+      expect((await actorOf(otherCompany)).body).toMatchObject({ type: "none" });
+    });
+
+    it("logs one warning per rejected run", async () => {
+      const warn = vi.spyOn(logger, "warn");
+      const ctx = setup({ status: "cancelled", finishedAt: minutesAgo(30) });
+      await actorOf(ctx);
+      await actorOf(ctx);
+      const rejections = warn.mock.calls.filter(
+        ([, message]) => message === "agent jwt rejected: its run is no longer live",
+      );
+      expect(rejections).toHaveLength(1);
+      expect(rejections[0]![0]).toMatchObject({ runId: ctx.runId });
     });
   });
 });

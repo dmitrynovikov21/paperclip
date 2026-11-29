@@ -50,6 +50,61 @@ async function resolveLegacyRunResponsibleUserId(
   return normalizeOptionalString(run?.responsibleUserId);
 }
 
+// HELA-21417: a run JWT authenticates only while its run is live, plus a short grace after
+// the run ends. Until now the key lived TTL from the run start whatever the run did: long
+// runs lost their handoff at minute 61, and the key of a finished run stayed usable for the
+// rest of the hour. With this check the TTL can sit above the reaper ceiling without a
+// finished run's key outliving its run by more than the grace.
+const AGENT_JWT_RUN_TERMINAL_STATUSES = new Set(["succeeded", "interrupted", "failed", "cancelled", "timed_out"]);
+const AGENT_JWT_RUN_CACHE_MS = 15_000;
+const AGENT_JWT_RUN_CACHE_MAX = 5_000;
+const DEFAULT_AGENT_JWT_RUN_GRACE_SECONDS = 300;
+
+type AgentJwtRunRow = {
+  agentId: string;
+  companyId: string;
+  status: string;
+  finishedAt: Date | string | null;
+};
+
+const agentJwtRunCache = new Map<string, { run: AgentJwtRunRow | null; checkedAt: number }>();
+const agentJwtRunRejectionLogged = new Set<string>();
+
+function agentJwtRunGraceMs() {
+  const parsed = Number(process.env.PAPERCLIP_AGENT_JWT_RUN_GRACE_SECONDS);
+  const seconds = Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULT_AGENT_JWT_RUN_GRACE_SECONDS;
+  return seconds * 1000;
+}
+
+async function loadAgentJwtRun(db: Db, runId: string): Promise<AgentJwtRunRow | null> {
+  const now = Date.now();
+  const cached = agentJwtRunCache.get(runId);
+  if (cached && now - cached.checkedAt < AGENT_JWT_RUN_CACHE_MS) return cached.run;
+  const run = isUuidLike(runId)
+    ? await db
+        .select({
+          agentId: heartbeatRuns.agentId,
+          companyId: heartbeatRuns.companyId,
+          status: heartbeatRuns.status,
+          finishedAt: heartbeatRuns.finishedAt,
+        })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, runId))
+        .then((rows) => rows[0] ?? null)
+    : null;
+  if (agentJwtRunCache.size >= AGENT_JWT_RUN_CACHE_MAX) agentJwtRunCache.clear();
+  agentJwtRunCache.set(runId, { run, checkedAt: now });
+  return run;
+}
+
+async function agentJwtRunIsLive(db: Db, claims: { sub: string; company_id: string; run_id: string }) {
+  const run = await loadAgentJwtRun(db, claims.run_id);
+  if (!run || run.agentId !== claims.sub || run.companyId !== claims.company_id) return false;
+  if (!AGENT_JWT_RUN_TERMINAL_STATUSES.has(run.status)) return true;
+  const finishedAtMs = run.finishedAt ? new Date(run.finishedAt).getTime() : Number.NaN;
+  return Number.isFinite(finishedAtMs) && Date.now() - finishedAtMs <= agentJwtRunGraceMs();
+}
+
 async function loadResponsibleUserMemberships(
   db: Db,
   input: { companyId: string; userId: string | null },
@@ -286,6 +341,25 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       }
 
       if (agentRecord.status === "terminated" || agentRecord.status === "pending_approval") {
+        next();
+        return;
+      }
+
+      if (!(await agentJwtRunIsLive(db, claims))) {
+        if (!agentJwtRunRejectionLogged.has(claims.run_id)) {
+          if (agentJwtRunRejectionLogged.size >= AGENT_JWT_RUN_CACHE_MAX) agentJwtRunRejectionLogged.clear();
+          agentJwtRunRejectionLogged.add(claims.run_id);
+          logger.warn(
+            {
+              companyId: claims.company_id,
+              agentId: claims.sub,
+              runId: claims.run_id,
+              method: req.method,
+              url: req.originalUrl,
+            },
+            "agent jwt rejected: its run is no longer live",
+          );
+        }
         next();
         return;
       }

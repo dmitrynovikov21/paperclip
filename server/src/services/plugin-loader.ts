@@ -25,7 +25,7 @@
  * @see PLUGIN_SPEC.md §12 — Process Model
  */
 import { existsSync, realpathSync } from "node:fs";
-import { readdir, readFile, rm, stat } from "node:fs/promises";
+import { readdir, readFile, realpath, rm, stat } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
@@ -1358,9 +1358,12 @@ export function pluginLoader(
     let raw: unknown;
 
     try {
-      // Dynamic import works for both .js (ESM) and .cjs (CJS) manifests
-      const manifestUrl = pathToFileURL(manifestPath);
-      const manifestStat = await stat(manifestPath);
+      // Import the current physical build, not the stable install symlink.
+      // Node can keep resolving an imported symlink to its old target even
+      // after the symlink changes; the mtime query alone does not fix that.
+      const resolvedManifestPath = await realpath(manifestPath);
+      const manifestUrl = pathToFileURL(resolvedManifestPath);
+      const manifestStat = await stat(resolvedManifestPath);
       manifestUrl.searchParams.set("mtime", String(Math.trunc(manifestStat.mtimeMs)));
       const mod = await import(manifestUrl.href) as Record<string, unknown>;
       // The manifest may be the default export or the module itself

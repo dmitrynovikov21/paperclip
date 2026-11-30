@@ -54,6 +54,8 @@ const DEFAULT_JOB_TIMEOUT_MS = 5 * 60 * 1_000;
 
 /** Maximum number of concurrent job executions across all plugins. */
 const DEFAULT_MAX_CONCURRENT_JOBS = 10;
+/** PostgreSQL `integer` limit for plugin_job_runs.duration_ms. */
+const MAX_JOB_DURATION_MS = 2_147_483_647;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -706,11 +708,14 @@ export function createPluginJobScheduler(
         );
 
       for (const run of runningRuns) {
+        const elapsedMs = run.startedAt ? Date.now() - run.startedAt.getTime() : null;
         await jobStore.completeRun(run.id, {
           status: "cancelled",
           error: "Plugin unregistered",
-          durationMs: run.startedAt
-            ? Date.now() - run.startedAt.getTime()
+          // An abandoned run can be older than the 32-bit duration column.
+          // Keep its terminal status and leave an unrepresentable duration null.
+          durationMs: elapsedMs !== null && elapsedMs >= 0 && elapsedMs <= MAX_JOB_DURATION_MS
+            ? elapsedMs
             : null,
         });
       }
